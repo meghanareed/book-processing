@@ -238,7 +238,13 @@ often, so it is the last resort and is asked slowly.
 Only English blurbs are kept. Apple and Google list translations under the
 original title and author, so a German, Dutch or Italian edition passes every
 title and author check; a blurb whose common words are mostly foreign is
-skipped and the next match, or the next source, is tried instead.
+skipped and the next match, or the next source, is tried instead. So is one
+under 100 characters: that is an edition note ("Special Edition Paperback"), a
+series line or a tagline, not a blurb.
+
+When Google's daily quota runs out, the run stops asking it for an hour and
+carries on with the other sources. Those books are not marked as tried, so the
+next run asks Google about them again.
 
 Hardcover is a free catalogue with an official API. It needs a token: sign up
 at hardcover.app, copy the token from hardcover.app/account/api, and set
