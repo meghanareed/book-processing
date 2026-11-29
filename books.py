@@ -988,7 +988,40 @@ def _subtitle_words(title) -> set[str]:
     subtitle = full.split(":", 1)[1] if ":" in full else ""
     if _PITCH.search(subtitle):
         return set()
-    return set(re.findall(r"[a-z]{4,}", subtitle.lower()))
+    # Three letters, not four: in "Down & Dirty: Zak" against "Down & Dirty: Jag"
+    # the names are the only difference.
+    return set(re.findall(r"[a-z]{3,}", subtitle.lower())) - _SUBTITLE_FILLER
+
+
+_SUBTITLE_FILLER = set("the and for her his its our you are but not with".split())
+
+
+def names_other_book(text, title) -> bool:
+    """True when a blurb names another book of the same series as this one.
+
+    A store can list book 2's blurb under book 1, and it says so itself: "Down &
+    Dirty: Jag is the second book in the Dirty Angels MC series" on the page for
+    "Down & Dirty: Zak". Only a short subtitle (a name, or a few words) is
+    checked: that is what tells such books apart. A long one ("How Not to Die:
+    Discover the Foods...") is a pitch, and the blurb may name the book with
+    another ("How Not To Die: Revised and Updated").
+    """
+    own = _subtitle_words(title)
+    main = core_title(title)
+    full = re.sub(r"\s*[(\[].*", "", html_module.unescape(clean_text(title)))
+    subtitle = full.split(":", 1)[1] if ":" in full else ""
+    if (not own or not main or len(subtitle.split()) > 3
+            or _COLLECTION.search(clean_text(title))):
+        return False
+    words = [re.escape(w) for w in re.findall(r"[A-Za-z0-9']+", main) if w.lower() != "and"]
+    if not words:
+        return False
+    sep = r"(?:[\s&,.'-]|\band\b)*"
+    pattern = sep.join(words) + r"\s*:\s*([A-Za-z][A-Za-z']*(?: [A-Za-z']+){0,2})"
+    for m in re.finditer(pattern, html_module.unescape(clean_text(text)), re.IGNORECASE):
+        if not (set(re.findall(r"[a-z]{3,}", m.group(1).lower())) & own):
+            return True
+    return False
 
 
 def _title_key(title) -> str:
@@ -1060,10 +1093,12 @@ def looks_english(text) -> bool:
 MIN_DESCRIPTION_CHARS = 100
 
 
-def usable_description(text) -> bool:
-    """True for a blurb worth keeping: in English and long enough to be one."""
+def usable_description(text, title=None) -> bool:
+    """True for a blurb worth keeping: in English, long enough to be one, and
+    (given the title) not naming another book of the series."""
     n = len(" ".join(clean_text(text).split()))
-    return n > 0 and n >= MIN_DESCRIPTION_CHARS and looks_english(text)
+    return (n > 0 and n >= MIN_DESCRIPTION_CHARS and looks_english(text)
+            and not (title and names_other_book(text, title)))
 
 
 # Google's quota is 1,000 requests a day. Once it answers 429, every later
@@ -1297,7 +1332,7 @@ def lookup_apple_books(title: str, author: str) -> dict:
             text = re.sub(r"\n\s*\n+", "\n", text).strip()
             if len(text) > AMAZON_DESCRIPTION_MAX_CHARS:
                 text = text[:AMAZON_DESCRIPTION_MAX_CHARS].rsplit(" ", 1)[0] + "…"
-            if usable_description(text):
+            if usable_description(text, title):
                 return {**blank, "Description": text, "Lookup Source": "Apple Books"}
     except requests.RequestException as e:
         return {**blank, "Lookup Error": f"Apple Books unreachable: {type(e).__name__}"}
@@ -1369,7 +1404,7 @@ def lookup_hardcover(title: str, author: str) -> dict:
             text = re.sub(r"\n\s*\n+", "\n", text).strip()
             if len(text) > AMAZON_DESCRIPTION_MAX_CHARS:
                 text = text[:AMAZON_DESCRIPTION_MAX_CHARS].rsplit(" ", 1)[0] + "…"
-            if usable_description(text):
+            if usable_description(text, title):
                 return {**blank, "Description": text, "Lookup Source": "Hardcover"}
     except requests.RequestException as e:
         return {**blank, "Lookup Error": f"Hardcover unreachable: {type(e).__name__}"}
@@ -1616,6 +1651,9 @@ def lookup_amazon_description(asin: str, title: str = "", author: str = "") -> d
         if not looks_english(text):
             return {"Description": "", "Lookup Source": "",
                     "Lookup Error": f"Amazon page for {asin} has a blurb that is not in English"}
+        if names_other_book(text, title):
+            return {"Description": "", "Lookup Source": "",
+                    "Lookup Error": f"Amazon page for {asin} has the blurb of another book in the series"}
         if not usable_description(text):
             return {"Description": "", "Lookup Source": "",
                     "Lookup Error": f"Amazon page for {asin} has only a line, not a blurb"}
@@ -1768,7 +1806,7 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
     # With no author this matched on the title alone, and "Carnage" or "Groupie"
     # is the name of several books. A blurb for the wrong one reads just as well
     # as the right one, so the row goes without until it has an author.
-    if is_vague_author(author) or not usable_description(google_result.get("Description")):
+    if is_vague_author(author) or not usable_description(google_result.get("Description"), title):
         google_result["Description"] = ""
     if google_result.get("Lookup Error"):
         result["Lookup Error"] = google_result["Lookup Error"]
@@ -1778,7 +1816,7 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
     if free_sources and not clean_text(result["ISBN_10"]) and not clean_text(result["ISBN_13"]) and not clean_text(result["Description"]) and not clean_text(result["Genre"]):
         time.sleep(LOOKUP_SLEEP_SECONDS)
         openlib_result = lookup_open_library(title, author)
-        if not usable_description(openlib_result.get("Description")):
+        if not usable_description(openlib_result.get("Description"), title):
             openlib_result["Description"] = ""
         if openlib_result.get("Lookup Error") and not result["Lookup Error"]:
             result["Lookup Error"] = openlib_result["Lookup Error"]
