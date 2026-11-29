@@ -966,9 +966,13 @@ def _run(args, missing_field: str | None) -> None:
                 attempts[free_sources_key(row, missing_field)] = datetime.date.today().isoformat()
             if lookup_failed:
                 lookup_errors += 1
-                # Once Amazon is paused the other sources still work, so a row
-                # only Amazon could fill is not a sign that the run is stuck.
-                if not lookup_error.startswith("Amazon skipped"):
+                # Once Amazon is paused, or Google's quota is used up, the other
+                # sources still work, so a row only those could fill is not a
+                # sign that the run is stuck. Anything else after them still is.
+                core = lookup_error
+                if core.startswith(books.GOOGLE_SKIPPED):
+                    core = core[len(books.GOOGLE_SKIPPED):].lstrip(" |")
+                if core and not core.startswith("Amazon skipped"):
                     consecutive_errors += 1
                 log(f"  [LOOKUP FAILED] {result['Lookup Error']}")
             else:

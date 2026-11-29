@@ -1052,6 +1052,34 @@ def looks_english(text) -> bool:
     return not (len(words) >= 25 and en < 3)
 
 
+# Shorter than this is an edition note, a series line or a tagline ("The Bookish
+# Box Exclusive Luxe Edition", "This is Book 1 of the King's Ranch MFM Series."),
+# not a blurb. Turning it down lets the next source supply the real one. A
+# genuine one-line summary ("A ranch owner clashes with his new horse
+# trainer...") is nearly always longer than this.
+MIN_DESCRIPTION_CHARS = 100
+
+
+def usable_description(text) -> bool:
+    """True for a blurb worth keeping: in English and long enough to be one."""
+    n = len(" ".join(clean_text(text).split()))
+    return n > 0 and n >= MIN_DESCRIPTION_CHARS and looks_english(text)
+
+
+# Google's quota is 1,000 requests a day. Once it answers 429, every later
+# request in the run gets the same answer, and each one used to count towards
+# the run's 25-failures-in-a-row stop, so a run with Apple, Hardcover and Open
+# Library still working aborted instead. Now Google is left alone for an hour,
+# then asked once more in case the day has turned over.
+GOOGLE_QUOTA_RETRY_SECONDS = 3600
+GOOGLE_QUOTA_OUT_AT = 0.0
+GOOGLE_SKIPPED = "Google skipped - quota used up"
+
+
+def google_quota_out() -> bool:
+    return bool(GOOGLE_QUOTA_OUT_AT) and time.time() - GOOGLE_QUOTA_OUT_AT < GOOGLE_QUOTA_RETRY_SECONDS
+
+
 def _empty_lookup() -> dict:
     return {
         "ISBN_10": "", "ISBN_13": "", "ASIN": "", "Lookup Source": "",
@@ -1269,7 +1297,7 @@ def lookup_apple_books(title: str, author: str) -> dict:
             text = re.sub(r"\n\s*\n+", "\n", text).strip()
             if len(text) > AMAZON_DESCRIPTION_MAX_CHARS:
                 text = text[:AMAZON_DESCRIPTION_MAX_CHARS].rsplit(" ", 1)[0] + "…"
-            if text and looks_english(text):
+            if usable_description(text):
                 return {**blank, "Description": text, "Lookup Source": "Apple Books"}
     except requests.RequestException as e:
         return {**blank, "Lookup Error": f"Apple Books unreachable: {type(e).__name__}"}
@@ -1341,7 +1369,7 @@ def lookup_hardcover(title: str, author: str) -> dict:
             text = re.sub(r"\n\s*\n+", "\n", text).strip()
             if len(text) > AMAZON_DESCRIPTION_MAX_CHARS:
                 text = text[:AMAZON_DESCRIPTION_MAX_CHARS].rsplit(" ", 1)[0] + "…"
-            if text and looks_english(text):
+            if usable_description(text):
                 return {**blank, "Description": text, "Lookup Source": "Hardcover"}
     except requests.RequestException as e:
         return {**blank, "Lookup Error": f"Hardcover unreachable: {type(e).__name__}"}
@@ -1588,6 +1616,9 @@ def lookup_amazon_description(asin: str, title: str = "", author: str = "") -> d
         if not looks_english(text):
             return {"Description": "", "Lookup Source": "",
                     "Lookup Error": f"Amazon page for {asin} has a blurb that is not in English"}
+        if not usable_description(text):
+            return {"Description": "", "Lookup Source": "",
+                    "Lookup Error": f"Amazon page for {asin} has only a line, not a blurb"}
         return {"Description": text,
                 "Lookup Source": "Amazon product page",
                 "Lookup Error": ""}
@@ -1716,7 +1747,7 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
     Apple and Hardcover were asked about recently and had no blurb for. Asking
     them again spends Google's daily quota on an answer we already have.
     """
-    global AMAZON_PAUSED, _AMAZON_BLOCKED_STREAK, AMAZON_REST_UNTIL
+    global AMAZON_PAUSED, _AMAZON_BLOCKED_STREAK, AMAZON_REST_UNTIL, GOOGLE_QUOTA_OUT_AT
 
     result = {
         "ISBN_10": "", "ISBN_13": "", "ASIN": "", "Lookup Source": "",
@@ -1724,11 +1755,20 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
         "Tropes": "", "Triggers": "", "Spice Tags": "", "Lookup Error": ""
     }
 
-    google_result = lookup_google_books(title, author) if free_sources else _empty_lookup()
+    google_skipped = free_sources and google_quota_out()
+    if free_sources and not google_skipped:
+        google_result = lookup_google_books(title, author)
+        if clean_text(google_result.get("Lookup Error")).startswith("Quota exceeded"):
+            if not google_quota_out():
+                print("    [GOOGLE] Quota used up; leaving Google alone for the next "
+                      f"{GOOGLE_QUOTA_RETRY_SECONDS // 60} minutes", flush=True)
+            GOOGLE_QUOTA_OUT_AT = time.time()
+    else:
+        google_result = _empty_lookup()
     # With no author this matched on the title alone, and "Carnage" or "Groupie"
     # is the name of several books. A blurb for the wrong one reads just as well
     # as the right one, so the row goes without until it has an author.
-    if is_vague_author(author) or not looks_english(google_result.get("Description")):
+    if is_vague_author(author) or not usable_description(google_result.get("Description")):
         google_result["Description"] = ""
     if google_result.get("Lookup Error"):
         result["Lookup Error"] = google_result["Lookup Error"]
@@ -1738,7 +1778,7 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
     if free_sources and not clean_text(result["ISBN_10"]) and not clean_text(result["ISBN_13"]) and not clean_text(result["Description"]) and not clean_text(result["Genre"]):
         time.sleep(LOOKUP_SLEEP_SECONDS)
         openlib_result = lookup_open_library(title, author)
-        if not looks_english(openlib_result.get("Description")):
+        if not usable_description(openlib_result.get("Description")):
             openlib_result["Description"] = ""
         if openlib_result.get("Lookup Error") and not result["Lookup Error"]:
             result["Lookup Error"] = openlib_result["Lookup Error"]
@@ -1826,6 +1866,12 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
                 # keep Amazon's too: without it a wrong book and a blocked page
                 # look the same in the log.
                 result["Lookup Error"] += f" | {amz['Lookup Error']}"
+
+    # Google was not asked, so "no blurb anywhere" is not an answer: the error
+    # keeps the book from being marked tried, or parked as one only Amazon has.
+    if google_skipped and not clean_text(result.get("Description")):
+        rest = clean_text(result["Lookup Error"])
+        result["Lookup Error"] = GOOGLE_SKIPPED + (f" | {rest}" if rest else "")
 
     if clean_text(result["Lookup Error"]) and not clean_text(result.get("Description")):
         print(f"    [SKIP AI] {result['Lookup Error']} — no description for "
