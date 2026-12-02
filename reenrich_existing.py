@@ -434,12 +434,26 @@ def should_skip(row: pd.Series, min_age_days: int, skip_threshold: float,
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def fetch_amazon_page_count(asin: str) -> int:
+def amazon_page_is_book(html: str, title: str, author: str) -> bool:
+    """True when an Amazon product page is the book with this title and author.
+
+    With no title there is nothing to check against, so the page is taken."""
+    if not clean_text(title):
+        return True
+    page_title, page_authors = books.amazon_title_and_authors(html)
+    return bool(page_title) and books.title_match(page_title, title)         and books.authors_match(page_authors, author)
+
+
+def fetch_amazon_page_count(asin: str, title: str = "", author: str = "") -> int:
     """
     Fetch page count from Amazon product page for a given ASIN.
     Looks for 'Print length' in the product details — Amazon Kindle books
     always list this even when Google Books has no data.
     Returns 0 if not found.
+
+    Many stored ASINs were the first hit of a title search and belong to
+    another book, so given a title the page has to match it and the author
+    (the same check the description lookup makes), or nothing is taken.
     """
     if not asin:
         return 0
@@ -452,6 +466,8 @@ def fetch_amazon_page_count(asin: str) -> int:
         })
         with urllib.request.urlopen(req, timeout=10) as resp:
             html = resp.read().decode("utf-8", errors="replace")
+        if not amazon_page_is_book(html, title, author):
+            return 0
         # "Print length" appears in product details table
         m = _re.search(r'Print length.*?(\d{2,4})\s*pages', html, _re.IGNORECASE | _re.DOTALL)
         if m:
@@ -939,13 +955,18 @@ def _run(args, missing_field: str | None) -> None:
             # an ASIN, try Amazon directly — Kindle books always have "Print length"
             # Only for rows that lack one: apply_result would discard it anyway,
             # and each needless product page brings Amazon's captcha closer.
+            # A lookup that already found this ASIN's page is another book has
+            # said all there is to say about it, so the page is not opened again.
+            asin_is_other_book = clean_text(result.get("Lookup Error", "")).find(
+                "is a different book") != -1
             if ("PageCount" in missing_now and not getattr(args, "ai_only", False)
                     and not books.amazon_skip_reason()
+                    and not asin_is_other_book
                     and str(result.get("PageCount") or "") in ("", "0")):
                 asin = clean_text(row.get("ASIN",""))
                 if asin:
                     books.note_amazon_page()
-                    amz_pages = fetch_amazon_page_count(asin)
+                    amz_pages = fetch_amazon_page_count(asin, title, author)
                     if amz_pages > 0:
                         result["PageCount"] = float(amz_pages)
                         log(f"  [AMAZON] Found PageCount={amz_pages} via ASIN")
