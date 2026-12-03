@@ -996,6 +996,31 @@ def _subtitle_words(title) -> set[str]:
 _SUBTITLE_FILLER = set("the and for her his its our you are but not with".split())
 
 
+# "Academy of Protectors is the first book in The Protector Guild series": the
+# blurb names its own book and the series it belongs to.
+_SERIES_ENTRY = re.compile(
+    r"([A-Z0-9][^.!?\n]{1,80}?)\s+is\s+(?:the\s+)?(?:[a-z]+\s+){0,2}?"
+    r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|final|last|"
+    r"\d+(?:st|nd|rd|th))\s+(?:[a-z]+\s+){0,2}?(?:in|of)\s+(?:the\s+)?"
+    r"([^.!?\n]{2,80}?)\s+(?:series|trilogy|duet|duology|saga)\b")
+
+
+def _names_series_entry(text, title) -> bool:
+    """True when a blurb says it is another book of a series named like this row,
+    as the page for "Academy of Protectors" did under "The Protector Guild"."""
+    own = _match_key(core_title(title))
+    if not own:
+        return False
+    for m in _SERIES_ENTRY.finditer(html_module.unescape(clean_text(text))):
+        book, series = m.group(1), m.group(2)
+        # "This is the first book in..." names no book, so it says nothing.
+        if _match_key(book) in ("this", "it", "thisbook", "thisnovel", "thisstory"):
+            continue
+        if _match_key(core_title(series)) == own and own not in _match_key(book):
+            return True
+    return False
+
+
 def names_other_book(text, title) -> bool:
     """True when a blurb names another book of the same series as this one.
 
@@ -1006,6 +1031,8 @@ def names_other_book(text, title) -> bool:
     Discover the Foods...") is a pitch, and the blurb may name the book with
     another ("How Not To Die: Revised and Updated").
     """
+    if _names_series_entry(text, title):
+        return True
     own = _subtitle_words(title)
     main = core_title(title)
     full = re.sub(r"\s*[(\[].*", "", html_module.unescape(clean_text(title)))
