@@ -957,11 +957,37 @@ def authors_match(candidate_authors, target_author: str) -> bool:
     if not isinstance(candidate_authors, list):
         candidate_authors = [candidate_authors]
     candidates = [p for a in candidate_authors for p in _author_parts(a)]
-    return any(
+    if any(
         cs == ts and (not ci or not ti or ci == ti)
         for ci, cs in candidates
         for ti, ts in _author_parts(target_author)
-    )
+    ):
+        return True
+    return _named_in_full(candidate_authors, target_author)
+
+
+def _name_words(name) -> list[str]:
+    return [k for k in (_match_key(p) for p in re.split(r"[.\s]+", name)) if k]
+
+
+def _named_in_full(candidate_authors, target_author) -> bool:
+    """True when a candidate's whole name appears, word for word, in the row's author.
+
+    Rows sometimes run co-authors together with no comma — "Angel Lawson
+    Samantha Rue" — which reads as one person with the surname Rue, so the
+    surname check refuses "Angel Lawson".  A full name of two or more words
+    found as consecutive words inside the row's author is the same person.
+    """
+    target = _name_words(html_module.unescape(clean_text(target_author)))
+    for author in candidate_authors:
+        for person in re.split(r"[,;&]|\band\b", html_module.unescape(clean_text(author))):
+            words = _name_words(person)
+            if len(words) < 2 or len(words[-1]) < 2:
+                continue
+            n = len(words)
+            if any(target[i:i + n] == words for i in range(len(target) - n + 1)):
+                return True
+    return False
 
 
 _VOLUME = re.compile(r"\b(?:book|vol(?:ume)?|part|#)\.?\s*#?(\d+|one|two|three|four|five|six)\b",
