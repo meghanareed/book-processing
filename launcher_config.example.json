@@ -29,7 +29,11 @@
 
   "amazon_owned_books": {
     "start_page": 1,
-    "max_pages": 50
+    "max_pages": 50,
+    "page_load_wait": 7.0,
+    "page_retries": 4,
+    "retry_backoff": 20,
+    "batch_cooldown": 180
   },
 
   "storygraph": {

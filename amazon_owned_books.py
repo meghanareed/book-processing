@@ -26,6 +26,7 @@
 #                                              inside the same DigitalEntitySummary container)
 #   Next page  : not used — pages are addressed by ?pageNumber=N, see go_to_page
 
+import random
 import re
 import sys
 import time
@@ -147,7 +148,13 @@ TEST_PAGE_LIMIT = 0      # 0 = all pages; positive int = stop early for testing
 START_PAGE      = _launcher_config.get("amazon_owned_books", {}).get("start_page", 1)
 _max_pages      = _launcher_config.get("amazon_owned_books", {}).get("max_pages", 0)
 END_PAGE        = (START_PAGE + _max_pages - 1) if _max_pages > 0 else 0  # 0 = no limit (scrape everything)
-PAGE_LOAD_WAIT  = 3.5    # seconds after clicking Next
+_amz            = _launcher_config.get("amazon_owned_books", {})
+PAGE_LOAD_WAIT  = float(_amz.get("page_load_wait", 7.0))    # seconds after each page (plus 0-4s jitter)
+PAGE_RETRIES    = int(_amz.get("page_retries", 4))          # tries per page on an error/empty page
+PAGE_RETRY_BACKOFF = int(_amz.get("retry_backoff", 20))     # seconds; waits 1x, 2x, 3x between tries
+BATCH_COOLDOWN  = int(_amz.get("batch_cooldown", 180))      # seconds to rest after an error stop
+MAX_BATCH_FAILURES = 3   # consecutive error-stops on the same page before giving up
+_FAILED_PAGE    = None   # set when a scrape stopped on an error page (not the real end)
 LOGIN_TIMEOUT   = 300    # seconds the user has to log in (5 min)
 BATCH_SIZE      = 10     # scrape this many pages, then merge+save, then continue in same session
 
@@ -571,18 +578,36 @@ def go_to_page(page, page_num: int) -> bool:
     the library is detected now.
     """
     target = library_url(page_num)
-    try:
-        page.goto(target, wait_until="domcontentloaded")
-    except (PlaywrightError, PlaywrightTimeoutError):
-        pass  # the SPA fires its own internal redirect; the card wait below decides
 
-    try:
-        page.wait_for_selector("div.digital_entity_details", timeout=12_000)
-    except PlaywrightTimeoutError:
-        log(f"    [PAGINATION] No cards on page {page_num} — treating as past the end.")
-        return False
+    # Amazon's "Sorry, something went wrong on our end" page has no cards, so it
+    # looks exactly like a page past the end.  A real end is served as a repeat
+    # of the last page (handled by the stalled-page check), so an empty page is
+    # almost always a transient error or throttling.  Back off and retry before
+    # giving up, rather than ending the whole run on one bad response.
+    for attempt in range(1, PAGE_RETRIES + 1):
+        try:
+            page.goto(target, wait_until="domcontentloaded")
+        except (PlaywrightError, PlaywrightTimeoutError):
+            pass  # the SPA fires its own internal redirect; the card wait below decides
 
-    time.sleep(PAGE_LOAD_WAIT)
+        try:
+            page.wait_for_selector("div.digital_entity_details", timeout=12_000)
+            break
+        except PlaywrightTimeoutError:
+            try:
+                sorry = "something went wrong on our end" in page.inner_text("body").lower()
+            except (PlaywrightError, PlaywrightTimeoutError):
+                sorry = False
+            reason = "Amazon error page" if sorry else "no cards"
+            if attempt == PAGE_RETRIES:
+                log(f"    [PAGINATION] {reason} on page {page_num} after {attempt} tries — stopping.")
+                return False
+            wait = PAGE_RETRY_BACKOFF * attempt + random.uniform(0, 5)
+            log(f"    [PAGINATION] {reason} on page {page_num} (try {attempt}/{PAGE_RETRIES}) "
+                f"— waiting {wait:.0f}s then retrying.")
+            time.sleep(wait)
+
+    time.sleep(PAGE_LOAD_WAIT + random.uniform(0, 4))
     return True
 
 
@@ -634,6 +659,8 @@ def scrape_amazon_library(page, start_page: int = 1, stop_after_page: int = 0) -
 
         advanced = go_to_page(page, page_num + 1)
         if not advanced:
+            global _FAILED_PAGE
+            _FAILED_PAGE = page_num + 1
             log(f"  Pagination stopped after page {page_num} — see [PAGINATION] lines above for reason.")
             break
 
@@ -847,9 +874,15 @@ def _scrape_batch(page, first_page: int, last_page: int) -> list[dict]:
     """
     Using the already-open browser page, navigate to first_page and scrape
     through to last_page.  The browser stays open between batches so the
-    Amazon session (login cookies) is preserved.
+    Amazon session (login cookies) is preserved.  If Amazon serves an error
+    page, _FAILED_PAGE is set so the caller can resume from that page.
     """
-    _navigate_to_batch_start(page, first_page)
+    global _FAILED_PAGE
+    _FAILED_PAGE = None
+    log(f"  Navigating to page {first_page}")
+    if not go_to_page(page, first_page):
+        _FAILED_PAGE = first_page
+        return []
     log(f"  Scraping pages {first_page} to {last_page}...")
     return scrape_amazon_library(
         page,
@@ -891,6 +924,8 @@ def _main() -> None:
     grand_r_updated  = 0
     grand_r_skipped  = 0
     batch_num        = 0
+    consecutive_failures = 0
+    last_failed_page = None
 
     # ── Single browser session for the entire run ─────────────────────────
     # Keeping the browser open between batches preserves the Amazon login
@@ -959,6 +994,23 @@ def _main() -> None:
                         raise
                 else:
                     log(f"Batch {batch_num}: empty — end of library reached.")
+
+                # ── Error-page stop: resume from the failed page ──────────
+                if _FAILED_PAGE is not None:
+                    if _FAILED_PAGE == last_failed_page:
+                        consecutive_failures += 1
+                    else:
+                        consecutive_failures, last_failed_page = 1, _FAILED_PAGE
+                    if consecutive_failures >= MAX_BATCH_FAILURES:
+                        log(f"STOP: page {_FAILED_PAGE} failed {consecutive_failures} batches in a row "
+                            f"— Amazon is blocking us. Re-run later with start_page={_FAILED_PAGE}.")
+                        break
+                    log(f"Batch ended on an Amazon error at page {_FAILED_PAGE} — "
+                        f"resting {BATCH_COOLDOWN}s, then resuming from that page.")
+                    time.sleep(BATCH_COOLDOWN)
+                    current_page = _FAILED_PAGE
+                    continue
+                consecutive_failures, last_failed_page = 0, None
 
                 # ── Stop conditions ───────────────────────────────────────
                 log(f"Checking stop conditions: end_page={end_page}, batch_last={batch_last}, batch_books={'empty' if not batch_books else f'{len(batch_books)} books'}")

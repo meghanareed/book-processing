@@ -102,6 +102,12 @@ DEFAULT_CONFIG = {
     "amazon_owned_books": {
         "start_page": 1,
         "max_pages": 0,  # 0 = all pages
+        # Pacing that got a full run through without Amazon's "Sorry,
+        # something went wrong" page.  Raise page_load_wait if it returns.
+        "page_load_wait": 7.0,    # seconds after each page (plus 0-4s random jitter)
+        "page_retries": 4,        # tries per page on an error/empty page
+        "retry_backoff": 20,      # seconds; waits 1x, 2x, 3x this between tries
+        "batch_cooldown": 180,    # seconds to rest before resuming after an error stop
     },
     "storygraph": {
         "max_books": 0,  # 0 = all books
@@ -793,7 +799,22 @@ class SettingsDialog(tk.Toplevel):
         self.amazon_vars["max_pages"] = tk.IntVar(value=self.config.get("amazon_owned_books", {}).get("max_pages", 0))
         ttk.Spinbox(parent, from_=0, to=999, textvariable=self.amazon_vars["max_pages"], width=10).grid(row=1, column=1, sticky="w", pady=5)
         ttk.Label(parent, text="(0 = all pages)", font=("", 8), foreground="gray").grid(row=1, column=2, sticky="w", padx=5)
-        
+
+        cfg = self.config.get("amazon_owned_books", {})
+        d = DEFAULT_CONFIG["amazon_owned_books"]
+        ttk.Label(parent, text="Pacing (avoids Amazon's \"Sorry\" error page)", font=("", 9, "bold")).grid(row=2, column=0, columnspan=3, sticky="w", pady=(15, 5))
+        rows = [
+            ("page_load_wait", "Wait per page (seconds):", tk.DoubleVar, 1, 60, "plus 0-4s random jitter"),
+            ("page_retries", "Retries on error page:", tk.IntVar, 1, 10, "tries per page before giving up"),
+            ("retry_backoff", "Retry backoff (seconds):", tk.IntVar, 5, 300, "waits 1x, 2x, 3x this between tries"),
+            ("batch_cooldown", "Cooldown after error (seconds):", tk.IntVar, 0, 900, "rest before resuming the failed page"),
+        ]
+        for i, (key, label, var_cls, lo, hi, hint) in enumerate(rows, start=3):
+            ttk.Label(parent, text=label).grid(row=i, column=0, sticky="w", pady=3)
+            self.amazon_vars[key] = var_cls(value=cfg.get(key, d[key]))
+            ttk.Spinbox(parent, from_=lo, to=hi, textvariable=self.amazon_vars[key], width=10).grid(row=i, column=1, sticky="w", pady=3)
+            ttk.Label(parent, text=f"({hint})", font=("", 8), foreground="gray").grid(row=i, column=2, sticky="w", padx=5)
+
         parent.columnconfigure(1, weight=1)
     
     def build_storygraph_settings(self, parent):
