@@ -84,6 +84,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import os
 import importlib.util
 import json
 import shutil
@@ -653,6 +654,53 @@ def save_excel(df: pd.DataFrame) -> None:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+LOCK_PATH = EXCEL_PATH.parent / "_reenrich.lock"
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if a process with this id is running (Windows and POSIX)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_lock() -> None:
+    """
+    Refuse to run while another re-enrichment is running.  Each run loads the
+    whole sheet and writes the whole sheet back, so two at once overwrite each
+    other's results.  A lock left by a run that died is taken over.
+    """
+    try:
+        owner = int(LOCK_PATH.read_text().strip() or 0)
+    except (OSError, ValueError):
+        owner = 0
+    if owner and owner != os.getpid() and _pid_alive(owner):
+        sys.exit(f"ERROR: another re-enrichment is already running (process {owner}). "
+                 f"Two runs at once overwrite each other's results; wait for it to finish.")
+    LOCK_PATH.write_text(str(os.getpid()))
+
+
+def release_lock() -> None:
+    try:
+        if LOCK_PATH.read_text().strip() == str(os.getpid()):
+            LOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Re-enrich existing books_output.xlsx rows")
     parser.add_argument("--dry-run",        action="store_true", help="Show changes without saving")
@@ -672,6 +720,8 @@ def main() -> None:
                         help=f"Amazon pages to open before resting it, across runs (default {DEFAULT_AMAZON_PAGES_PER_WINDOW}; 0 = none)")
     parser.add_argument("--amazon-rest-hours", type=float, default=DEFAULT_AMAZON_REST_HOURS,
                         help=f"Hours to leave Amazon alone after each window (default {DEFAULT_AMAZON_REST_HOURS}; doubled after a block)")
+    parser.add_argument("--unenriched",      action="store_true", help="Only rows whose Metadata Enriched is not Yes (books that never finished enrichment, e.g. after an Amazon captcha)")
+    parser.add_argument("--newest-first",    action="store_true", help="Work from the bottom of the sheet up, so the newest books go first (applies before --limit)")
     parser.add_argument("--ai-only",         action="store_true", help="Only run the model on rows that have a description but no tropes or spice tags; no book lookups")
     args = parser.parse_args()
 
@@ -681,6 +731,8 @@ def main() -> None:
     if args.ai_only and missing_field:
         sys.exit("ERROR: --ai-only picks its own rows; leave out --missing")
 
+    if not args.dry_run and not args.recategorize:
+        acquire_lock()
     _open_log()
     try:
         _run(args, missing_field)
@@ -696,6 +748,7 @@ def main() -> None:
             save_amazon_usage()
             log(f"Amazon pages opened this run: {books.AMAZON_PAGES_USED}")
         _close_log()
+        release_lock()
 
 
 def _run(args, missing_field: str | None) -> None:
@@ -823,6 +876,12 @@ def _run(args, missing_field: str | None) -> None:
             i for i, row in df.iterrows()
             if clean_text(row.get("Title", "")) and needs_work(row, missing_field)
         ]
+    if getattr(args, "unenriched", False):
+        has_gaps_indices = [
+            i for i in has_gaps_indices
+            if clean_text(df.at[i, "Metadata Enriched"] if "Metadata Enriched" in df.columns else "").lower() != "yes"
+        ]
+        log("Filter           : only rows not yet marked Metadata Enriched")
     log(f"Rows with gaps    : {len(has_gaps_indices)}")
 
     eligible_indices = []
@@ -886,6 +945,10 @@ def _run(args, missing_field: str | None) -> None:
             log(f"Amazon only       : {len(first)} (free sources had nothing this week)")
             if held:
                 log(f"Waiting for Amazon: {len(held)} (left for a run with Amazon pages free)")
+
+    if getattr(args, "newest_first", False):
+        eligible_indices = list(reversed(eligible_indices))
+        log("Order            : newest (bottom of sheet) first")
 
     if args.limit:
         eligible_indices = eligible_indices[: args.limit]
