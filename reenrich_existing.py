@@ -557,6 +557,14 @@ def apply_result(row: pd.Series, result: dict) -> tuple[pd.Series, list[str]]:
     changed = []
     row = row.copy()
 
+    # The ASIN on the row was another book and the lookup found the right one.
+    # Everything else here only fills blanks, so this has to be said explicitly.
+    new_asin = clean_text(result.get("ASIN"))
+    if (result.get("ASIN_Corrected") and new_asin and "ASIN" in row.index
+            and new_asin != clean_text(row["ASIN"])):
+        row["ASIN"] = new_asin
+        changed.append("ASIN")
+
     for field, new_val in result.items():
         if field not in row.index:
             continue
