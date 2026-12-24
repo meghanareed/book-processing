@@ -1,5 +1,6 @@
 import os
 import re
+import difflib
 import urllib.parse
 import json
 import time
@@ -1105,6 +1106,43 @@ def title_match(candidate_title: str, target_title: str) -> bool:
     return not (cw and tw) or bool(cw & tw)
 
 
+def near_title_match(candidate_title: str, target_title: str) -> bool:
+    """title_match, forgiving one slip in the row's title.
+
+    The sheet's titles carry a stray "Series", a typo ("Indicated" for
+    "Indicted"), or a store's censoring ("F***ing" shown as "Pucking"), and none
+    of those make the page another book.  Only for use alongside an author that
+    matches: a near-identical title alone could be a sibling book.  Digits
+    must agree so "Hearts 2" is never "Hearts 3", and the box-set and volume
+    guards of title_match still apply.
+    """
+    if title_match(candidate_title, target_title):
+        return True
+
+    def key(t):
+        t = re.sub(r"\s+series\s*$", "", core_title(t), flags=re.IGNORECASE)
+        t = re.sub(r"^(?:the|a|an)\s+", "", t.strip(), flags=re.IGNORECASE)
+        return _match_key(re.sub(r"\s*&\s*", " and ", t))
+
+    c, t = key(candidate_title), key(target_title)
+    if not c or not t:
+        return False
+    if bool(_COLLECTION.search(clean_text(candidate_title))) != bool(
+            _COLLECTION.search(clean_text(target_title))):
+        return False
+    cv, tv = _volume_number(candidate_title), _volume_number(target_title)
+    if cv and tv and cv != tv:
+        return False
+    if re.findall(r"\d+", c) != re.findall(r"\d+", t):
+        return False
+    cw, tw = _subtitle_words(candidate_title), _subtitle_words(target_title)
+    if cw and tw and not cw & tw:
+        return False
+    if c == t:
+        return True
+    return min(len(c), len(t)) >= 8 and difflib.SequenceMatcher(None, c, t).ratio() >= 0.92
+
+
 # Common short words, for telling an English blurb from a foreign edition's.
 # Apple and Google list translations under the original title and author, so
 # a German or Dutch blurb passes every title and author check.
@@ -1345,7 +1383,7 @@ def amazon_asin_candidates(title: str, author: str) -> list[str]:
         card = html[pos:min(end, pos + 6000)]
         h2 = re.search(r"<h2[^>]*>(.*?)</h2>", card, re.S)
         card_title = _html_text(h2.group(1)) if h2 else ""
-        if card_title and title_match(card_title, title) and asin not in found:
+        if card_title and near_title_match(card_title, title) and asin not in found:
             found.append(asin)
     return found
 
@@ -1738,7 +1776,7 @@ def lookup_amazon_description(asin: str, title: str = "", author: str = "") -> d
                     "Lookup Error": f"Amazon blocked: page for {asin} has no product on it"}
 
         if clean_text(title):
-            if not (title_match(page_title, title)
+            if not (near_title_match(page_title, title)
                     and authors_match(page_authors, author)):
                 return {"Description": "", "Lookup Source": "",
                         "Lookup Error": f"Amazon page for {asin} is a different book: "
