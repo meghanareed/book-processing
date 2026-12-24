@@ -1,5 +1,6 @@
 import os
 import re
+import urllib.parse
 import json
 import time
 import shutil
@@ -1311,6 +1312,77 @@ def lookup_open_library(title: str, author: str) -> dict:
     return _empty_lookup()
 
 
+def amazon_asin_candidates(title: str, author: str) -> list[str]:
+    """ASINs of Amazon Kindle search results whose card title matches the book.
+
+    Goes through the same browser route as product pages: a plain request to
+    the search page is answered 503.  A card is kept only when the title it
+    shows matches, so a page is opened for a likely match and never for an
+    unrelated result.  The caller still checks the page itself, which also
+    checks the author."""
+    q = urllib.parse.urlencode({"k": f"{title} {author} kindle".strip(),
+                                "i": "digital-text"})
+    # Amazon sometimes answers 200 with a page that has no results in it, about
+    # one search in three, so an empty page is asked again before it is believed.
+    starts, html = [], ""
+    for attempt in range(3):
+        if attempt:
+            time.sleep(3)
+            note_amazon_page()
+        try:
+            status, html = _amazon_page_html(f"https://www.amazon.com/s?{q}")
+        except Exception:
+            return []
+        if status != 200 or "/validateCaptcha" in html:
+            return []
+        starts = [(m.start(), m.group(1))
+                  for m in re.finditer(r'data-asin="([A-Z0-9]{10})"', html)]
+        if starts:
+            break
+    found = []
+    for n, (pos, asin) in enumerate(starts):
+        end = starts[n + 1][0] if n + 1 < len(starts) else pos + 6000
+        card = html[pos:min(end, pos + 6000)]
+        h2 = re.search(r"<h2[^>]*>(.*?)</h2>", card, re.S)
+        card_title = _html_text(h2.group(1)) if h2 else ""
+        if card_title and title_match(card_title, title) and asin not in found:
+            found.append(asin)
+    return found
+
+
+def correct_amazon_asin(title: str, author: str, bad_asin: str,
+                        max_candidates: int = 2) -> dict:
+    """Find the right Amazon page for a book whose stored ASIN is another book.
+
+    Most ASINs in the sheet were the first hit of a title search, so some belong
+    to a different book.  Opens up to max_candidates search hits and takes the
+    first whose page matches the title and author, returning its ASIN and blurb.
+    Returns {} when none does; a captcha comes back as {"Lookup Error": ...} so
+    the caller can pause Amazon.  Each page opened counts against the window.
+    """
+    global AMAZON_PAUSED
+    if not ENABLE_ASIN_LOOKUP or is_vague_author(author) or amazon_skip_reason():
+        return {}
+    note_amazon_page()
+    tried = 0
+    for cand in amazon_asin_candidates(title, author):
+        if cand == clean_text(bad_asin):
+            continue
+        if tried >= max_candidates or amazon_skip_reason():
+            break
+        tried += 1
+        time.sleep(AMAZON_DESCRIPTION_SLEEP_SECONDS)
+        note_amazon_page()
+        amz = lookup_amazon_description(cand, title, author)
+        err = clean_text(amz.get("Lookup Error"))
+        if "captcha" in err or err.startswith("Amazon blocked"):
+            return {"Lookup Error": err}
+        if clean_text(amz.get("Description")):
+            return {"ASIN": cand, "Description": amz["Description"],
+                    "Lookup Source": amz.get("Lookup Source", "")}
+    return {}
+
+
 def lookup_amazon_asin(title: str, author: str) -> dict:
     if not ENABLE_ASIN_LOOKUP:
         return {"ASIN": "", "Lookup Source": ""}
@@ -1942,6 +2014,24 @@ def lookup_book_metadata(title: str, author: str, need_fields=None,
                                         time.time() + AMAZON_BLOCK_REST_SECONDS)
                 print(f"    [AMAZON] Pausing Amazon for the rest of this run: "
                       f"{amz['Lookup Error']}", flush=True)
+        # The stored ASIN is another book.  Look for the right page instead of
+        # leaving the row stuck behind a wrong ASIN that fails every run.
+        if ("is a different book" in clean_text(amz.get("Lookup Error"))
+                and clean_text(known_asin) and not AMAZON_PAUSED):
+            fixed = correct_amazon_asin(title, author, known_asin)
+            if clean_text(fixed.get("Description")):
+                print(f"    [ASIN] {known_asin} was another book; "
+                      f"{fixed['ASIN']} matches {clean_text(title)!r}", flush=True)
+                amz = {"Description": fixed["Description"],
+                       "Lookup Source": fixed.get("Lookup Source", ""), "Lookup Error": ""}
+                result["ASIN"] = fixed["ASIN"]
+                result["ASIN_Corrected"] = True
+            elif "captcha" in clean_text(fixed.get("Lookup Error")):
+                AMAZON_PAUSED = True
+                AMAZON_REST_UNTIL = max(AMAZON_REST_UNTIL,
+                                        time.time() + AMAZON_BLOCK_REST_SECONDS)
+                print(f"    [AMAZON] Pausing Amazon for the rest of this run: "
+                      f"{fixed['Lookup Error']}", flush=True)
         if clean_text(amz.get("Description")):
             result["Description"] = amz["Description"]
             if not clean_text(result.get("Lookup Source")):
