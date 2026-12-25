@@ -631,6 +631,87 @@ def apply_result(row: pd.Series, result: dict) -> tuple[pd.Series, list[str]]:
     return row, changed
 
 
+def _blurb_agrees(page: str, description: str) -> bool:
+    """True when a row's own description reads like the page's blurb.
+
+    Short generic titles ("Shadows", "Darling") are shared by many books, and the
+    stored ASIN was the first hit of a title-only search. A description already
+    in the sheet came from the right book, so its distinctive words show on the
+    right page. A row with no description (or too short a one) has nothing to
+    compare and is accepted on the title alone.
+    """
+    words = set(re.findall(r"[a-z]{5,}", clean_text(description)[:600].lower()))
+    if len(words) < 6:
+        return True
+    page_words = set(re.findall(r"[a-z]{5,}", re.sub(r"<[^>]+>", " ", page).lower()))
+    return len(words & page_words) / len(words) >= 0.5
+
+
+def fill_missing_authors(df: pd.DataFrame, args) -> None:
+    """Fill a blank Author from the stored ASIN's Amazon page.
+
+    The page names the book's own title and author, so it is read only when its
+    title matches the row's (and its blurb agrees with the row's description,
+    when it has one). Anything else is left blank and the ASIN Check column says
+    what the page showed instead, so the row can be settled by hand.
+    """
+    todo = [i for i, row in df.iterrows()
+            if clean_text(row.get("Title", "")) and clean_text(row.get("ASIN", ""))
+            and is_vague_author(clean_text(row.get("Author", "")))
+            and not clean_text(row.get("ASIN Check", "")).startswith(
+                ("Author found", "Author unconfirmed", "Author: page is"))]
+    # Books still to read first; the ones already read matter least.
+    todo.sort(key=lambda i: clean_text(df.at[i, "Read"]).lower() == "yes")
+    if args.limit:
+        todo = todo[:args.limit]
+    log(f"Fill authors: {len(todo)} row(s) with no author and an ASIN to read")
+
+    filled = other = 0
+    for n, i in enumerate(todo, 1):
+        if books.amazon_skip_reason():
+            log(f"Stopping: {books.amazon_skip_reason()}")
+            break
+        title = clean_text(df.at[i, "Title"])
+        asin = clean_text(df.at[i, "ASIN"])
+        time.sleep(books.AMAZON_DESCRIPTION_SLEEP_SECONDS)
+        books.note_amazon_page()
+        try:
+            status, page = books._amazon_page_html(f"https://www.amazon.com/dp/{asin}")
+        except Exception as e:
+            log(f"  [{n}/{len(todo)}] {title[:40]}: page failed ({type(e).__name__})")
+            continue
+        if "/validateCaptcha" in page or "Enter the characters you see below" in page:
+            books.AMAZON_PAUSED = True
+            books.AMAZON_REST_UNTIL = max(books.AMAZON_REST_UNTIL,
+                                          time.time() + books.AMAZON_BLOCK_REST_SECONDS)
+            log("Amazon served a captcha - stopping; it will rest before the next run.")
+            break
+        page_title, page_authors = books.amazon_title_and_authors(page)
+        if status != 200 or not page_title or not page_authors:
+            log(f"  [{n}/{len(todo)}] {title[:40]}: no title/author on the page (HTTP {status})")
+            continue
+        names = ", ".join(page_authors)
+        if not books.near_title_match(page_title, title):
+            df.at[i, "ASIN Check"] = f"Author: page is '{page_title[:50]}' by {names}"[:120]
+            other += 1
+            log(f"  [{n}/{len(todo)}] {title[:40]}: page is another book ({page_title[:40]})")
+        elif not _blurb_agrees(page, clean_text(df.at[i, "Description"])):
+            df.at[i, "ASIN Check"] = f"Author unconfirmed: {names} (blurb differs)"[:120]
+            other += 1
+            log(f"  [{n}/{len(todo)}] {title[:40]}: title matches but blurb differs ({names})")
+        else:
+            df.at[i, "Author"] = names
+            df.at[i, "ASIN Check"] = f"Author found: {names}"[:120]
+            filled += 1
+            log(f"  [{n}/{len(todo)}] {title[:40]} -> {names}")
+        if (filled + other) and (filled + other) % 10 == 0 and not args.dry_run:
+            save_excel(df)
+    log(f"Authors filled: {filled}; left for review: {other}")
+    if (filled or other) and not args.dry_run:
+        save_excel(df)
+        log("Saved.")
+
+
 _SERIES_TITLE = re.compile(
     r"\b(?:series|trilogy|duology|saga|box ?set|collection|omnibus)\s*$", re.IGNORECASE)
 
@@ -763,6 +844,7 @@ def main() -> None:
                         help=f"Hours to leave Amazon alone after each window (default {DEFAULT_AMAZON_REST_HOURS}; doubled after a block)")
     parser.add_argument("--unenriched",      action="store_true", help="Only rows whose Metadata Enriched is not Yes (books that never finished enrichment, e.g. after an Amazon captcha)")
     parser.add_argument("--newest-first",    action="store_true", help="Work from the bottom of the sheet up, so the newest books go first (applies before --limit)")
+    parser.add_argument("--fill-authors", action="store_true", help="Fill blank Author cells from each row's stored ASIN page (title and blurb must agree); uses the Amazon page window, so run it alone")
     parser.add_argument("--flag-asin-review", action="store_true", help="Fill the ASIN Check column for rows whose ASIN cannot be right (series-name titles, one ASIN shared by different titles), then exit; opens no pages")
     parser.add_argument("--ai-only",         action="store_true", help="Only run the model on rows that have a description but no tropes or spice tags; no book lookups")
     args = parser.parse_args()
@@ -908,6 +990,10 @@ def _run(args, missing_field: str | None) -> None:
 
     if args.recategorize:
         log("--recategorize given: category pass only, nothing else to do.")
+        return
+
+    if args.fill_authors:
+        fill_missing_authors(df, args)
         return
 
     if args.flag_asin_review:
