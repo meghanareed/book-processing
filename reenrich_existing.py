@@ -85,6 +85,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import importlib.util
 import json
 import shutil
@@ -630,6 +631,38 @@ def apply_result(row: pd.Series, result: dict) -> tuple[pd.Series, list[str]]:
     return row, changed
 
 
+_SERIES_TITLE = re.compile(
+    r"\b(?:series|trilogy|duology|saga|box ?set|collection|omnibus)\s*$", re.IGNORECASE)
+
+
+def asin_review_flags(df: pd.DataFrame) -> dict:
+    """Rows whose ASIN cannot be right, found without opening any page.
+
+    A title that names a whole series has no single page of its own, and one
+    ASIN held by rows with different titles belongs to at most one of them.
+    """
+    flags = {}
+    by_asin = {}
+    for i, row in df.iterrows():
+        title = clean_text(row.get("Title", ""))
+        asin = clean_text(row.get("ASIN", ""))
+        if title and _SERIES_TITLE.search(title):
+            flags[i] = "Title is a series name"
+        if asin and title:
+            by_asin.setdefault(asin, []).append((i, title))
+    for asin, rows in by_asin.items():
+        if len(rows) < 2:
+            continue
+        first = rows[0][1]
+        if all(books.near_title_match(first, t) or books.near_title_match(t, first)
+               for _, t in rows[1:]):
+            continue
+        for i, title in rows:
+            others = "; ".join(t for _, t in rows if t != title)[:80]
+            flags[i] = (flags[i] + "; " if i in flags else "") + f"Shared ASIN with: {others}"
+    return flags
+
+
 def save_excel(df: pd.DataFrame) -> None:
     """Atomic write: temp file → backup → rename."""
     import os
@@ -730,6 +763,7 @@ def main() -> None:
                         help=f"Hours to leave Amazon alone after each window (default {DEFAULT_AMAZON_REST_HOURS}; doubled after a block)")
     parser.add_argument("--unenriched",      action="store_true", help="Only rows whose Metadata Enriched is not Yes (books that never finished enrichment, e.g. after an Amazon captcha)")
     parser.add_argument("--newest-first",    action="store_true", help="Work from the bottom of the sheet up, so the newest books go first (applies before --limit)")
+    parser.add_argument("--flag-asin-review", action="store_true", help="Fill the ASIN Check column for rows whose ASIN cannot be right (series-name titles, one ASIN shared by different titles), then exit; opens no pages")
     parser.add_argument("--ai-only",         action="store_true", help="Only run the model on rows that have a description but no tropes or spice tags; no book lookups")
     args = parser.parse_args()
 
@@ -828,13 +862,21 @@ def _run(args, missing_field: str | None) -> None:
             save_excel(df)
             log("Saved column addition to file.")
 
+    # A column to filter on for rows whose stored ASIN cannot be trusted.
+    if "ASIN Check" not in df.columns:
+        df["ASIN Check"] = ""
+        log("Added 'ASIN Check' column to sheet.")
+        if not args.dry_run:
+            save_excel(df)
+            log("Saved column addition to file.")
+
     # Force string columns that pandas may have inferred as float64
     # (happens when a column is entirely empty/NaN on load).
     # Without this, writing a date string like '2026-06-17' crashes.
     STRING_COLS = [
         "Last Enriched", "Description", "Genre", "Tropes", "Triggers", "Spice Tags",
         "AgeRange", "LengthCategory", "ISBN_13", "ISBN_10", "ASIN",
-        "Lookup Source", "Metadata Enriched",
+        "Lookup Source", "Metadata Enriched", "ASIN Check",
     ]
     for col in STRING_COLS:
         if col in df.columns and df[col].dtype != object:
@@ -866,6 +908,22 @@ def _run(args, missing_field: str | None) -> None:
 
     if args.recategorize:
         log("--recategorize given: category pass only, nothing else to do.")
+        return
+
+    if args.flag_asin_review:
+        flags = asin_review_flags(df)
+        new = 0
+        for i, why in flags.items():
+            if clean_text(df.at[i, "ASIN Check"]).startswith("Wrong book"):
+                continue
+            if clean_text(df.at[i, "ASIN Check"]) != why:
+                df.at[i, "ASIN Check"] = why
+                new += 1
+        log(f"ASIN Check: flagged {new} row(s) for review "
+            f"({len(flags)} rows match a rule)")
+        if new and not args.dry_run:
+            save_excel(df)
+            log("Saved.")
         return
 
     # Two-pass eligibility: needs_work (has gaps) AND not skipped by date/fill%
@@ -1071,6 +1129,16 @@ def _run(args, missing_field: str | None) -> None:
                 consecutive_errors = 0
 
             new_row, changed = apply_result(row, result)
+
+            # Leave a mark in the sheet to filter on: the page for this ASIN is
+            # another book (and no better one was found), or it was replaced.
+            if "is a different book: " in lookup_error:
+                seen = lookup_error.split("is a different book: ", 1)[1].split(" | ")[0]
+                df.at[idx, "ASIN Check"] = f"Wrong book: ASIN page is '{seen[:60]}'"
+            elif result.get("ASIN_Corrected"):
+                df.at[idx, "ASIN Check"] = f"Corrected (was {clean_text(row.get('ASIN', ''))})"
+            elif not lookup_failed and clean_text(df.at[idx, "ASIN Check"]).startswith("Wrong book"):
+                df.at[idx, "ASIN Check"] = ""
 
             if lookup_failed:
                 # Do not stamp Last Enriched. The row was never actually looked
