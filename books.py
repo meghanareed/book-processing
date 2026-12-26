@@ -256,18 +256,20 @@ SPICE_TAGS = [
     # Power dynamic
     "Dom/sub", "Soft Dom", "Service Dom", "Brat Taming", "Power Exchange",
     "Switch Dynamic", "Master/Servant", "Sadism/Masochism",
+    "Daddy Kink", "Pet Play",
     # Praise and humiliation
     "Praise Kink", "Degradation", "Humiliation", "Begging",
-    "Orgasm Denial", "Edging", "Overstimulation",
+    "Orgasm Denial", "Edging", "Overstimulation", "Spitting",
     # Physical and sensation
     "Bondage/Restraint", "Impact Play", "Breath Play", "Marking/Biting",
     "Hair Pulling", "Knife Play", "Blood Play", "Temperature Play",
-    "Sensory Deprivation", "Toys",
+    "Sensory Deprivation", "Toys", "Pain Kink", "Water Sports",
     # Consent and pursuit  (these overlap with Triggers by design)
     "Dubcon", "Noncon", "Coercion", "Primal Play", "Captivity", "Somnophilia",
+    "CNC", "Fear Play",
     # Relational structure
     "Reverse Harem", "Menage", "Sharing", "Voyeurism", "Exhibitionism",
-    "Cuckolding",
+    "Cuckolding", "Sex Club", "DVP & TVP",
     # Possession and obsession
     "Possessiveness", "Obsession", "Stalking", "Ownership/Collaring",
     "Jealousy", "Touch Starved", "Codependency",
@@ -278,12 +280,27 @@ SPICE_TAGS = [
     # Situational
     "Public Sex", "Mirror Scene", "Shower/Bath Scene", "Roleplay",
     "Uniform/Costume", "Aftercare", "First Time", "Age Gap Dynamic",
-    "Teacher/Student", "Caretaking",
+    "Teacher/Student", "Caretaking", "Medical Play", "Cockwarming",
 ]
 
 # Lowercased tag -> canonical spelling, so the model's "praise kink" and
 # "Praise kink" both land on "Praise Kink".
 _SPICE_CANON = {t.lower(): t for t in SPICE_TAGS}
+
+# Kink names Dark Romance Reads uses for a tag this list already has under
+# another spelling.  Without these, normalize_spice_tags would drop rows
+# imported from that site the next time books.py rewrote the sheet.  The app
+# keeps the same map (SPICE_ALIAS in my-book-selector.html).
+_SPICE_RENAMES = {
+    "power dynamics": "Power Exchange",
+    "bdsm": "Dom/sub",
+    "bondage": "Bondage/Restraint",
+    "breeding": "Breeding Kink",
+    "gun & knife play": "Knife Play",
+    "marking": "Marking/Biting",
+    "tentacle play": "Tentacles",
+    "orgasm control": "Orgasm Denial",
+}
 
 
 def normalize_spice_tags(value: str) -> str:
@@ -301,7 +318,7 @@ def normalize_spice_tags(value: str) -> str:
     seen = set()
     for part in re.split(r"[;,|]+", text):
         key = part.strip().lower()
-        canon = _SPICE_CANON.get(key)
+        canon = _SPICE_CANON.get(key) or _SPICE_RENAMES.get(key)
         if canon and canon not in seen:
             seen.add(canon)
             out.append(canon)
